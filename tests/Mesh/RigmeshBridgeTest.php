@@ -109,7 +109,7 @@ final class RigmeshBridgeTest extends TestCase
 
     public function testLoopbackRm01RoundTripAndErrorTokenScrubbing(): void
     {
-        $token = 'unit-ipc-secret-' . bin2hex(random_bytes(8));
+        $token = bin2hex(random_bytes(32));
         $loop = new StreamSelectLoop();
         $codec = new FrameCodec();
         $server = new SocketServer('127.0.0.1:0', [], $loop);

@@ -34,6 +34,7 @@
         "discord-php-helpers/collection": "dev-main as 8.4.0",
         "discord-php/http": "^10.9.11",
         "monolog/monolog": "^3.0",
+        "valgorithms/rigmesh-client-php": "^0.1 || dev-master",
         "valgorithms/rigmesh-discord": "dev-master",
         "valgorithms/rigmesh-protocol": "dev-master",
         "valgorithms/rigmesh-ram": "dev-master",
@@ -126,6 +127,10 @@
         {
             "type": "vcs",
             "url": "https://github.com/Valgorithms/rigmesh-ram.git"
+        },
+        {
+            "type": "vcs",
+            "url": "https://github.com/Valgorithms/rigmesh-client-php.git"
         },
         {
             "type": "vcs",
