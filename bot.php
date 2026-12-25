@@ -104,7 +104,10 @@ $store = new Store($config->storePath, $filesystem);
 
 // One Discord connection, and therefore one Discord\Http — which is where the
 // rate-limit buckets live. Nothing else in the process may hold one.
-$botOptions = ['logger' => $logger];
+$botOptions = [
+    'logger' => $logger,
+    'disableVoiceClient' => true,
+];
 $cacheConfig = $meshRuntime->cacheConfig();
 if ($cacheConfig !== null) {
     $botOptions['cache'] = $cacheConfig;
