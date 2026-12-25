@@ -37,12 +37,31 @@ final class NewsletterFeed implements Module
         $this->clock = $clock === null ? static fn (): \DateTimeImmutable => new \DateTimeImmutable() : \Closure::fromCallable($clock);
         $this->coverageStart = ($this->clock)()->format(DATE_ATOM);
         foreach ($saved as $message) {
-            if (is_array($message) && $this->allowed($message['platform'] ?? '', $message['room'] ?? '', $message['author_id'] ?? '')
-                && is_string($message['id'] ?? null) && is_string($message['text'] ?? null)
-                && is_string($message['created_at'] ?? null) && is_string($message['updated_at'] ?? null)) {
-                $this->messages[$this->key($message['platform'], $message['room'], $message['id'])] = $message;
+            if (is_array($message)
+                && $this->allowed($message['platform'] ?? '', $message['room'] ?? '', $message['author_id'] ?? '')
+                && is_string($message['id'] ?? null) && $message['id'] !== ''
+                && is_string($message['text'] ?? null)
+                && is_string($message['created_at'] ?? null) && $message['created_at'] !== ''
+                && is_string($message['updated_at'] ?? null) && $message['updated_at'] !== '') {
+                $this->messages[$this->key($message['platform'], $message['room'], $message['id'])] = [
+                    'platform' => $message['platform'],
+                    'room' => $message['room'],
+                    'author_id' => $message['author_id'],
+                    'id' => $message['id'],
+                    'text' => $message['text'],
+                    'created_at' => $message['created_at'],
+                    'updated_at' => $message['updated_at'],
+                    'revised' => (bool) ($message['revised'] ?? false),
+                ];
             }
         }
+        uasort($this->messages, static function (array $a, array $b): int {
+            try {
+                return (new \DateTimeImmutable($a['updated_at'])) <=> (new \DateTimeImmutable($b['updated_at']));
+            } catch (\Exception) {
+                return strcmp($a['updated_at'], $b['updated_at']);
+            }
+        });
     }
 
     public function name(): string
@@ -66,24 +85,39 @@ final class NewsletterFeed implements Module
             return;
         }
         if ($message->deleted) {
-            if ($message->id !== null) {
-                unset($this->messages[$this->key($platform, $message->target, $message->id)]);
-            } elseif ($message->authorId !== null) {
+            $changed = false;
+            if ($message->id !== null && $message->id !== '') {
+                $key = $this->key($platform, $message->target, $message->id);
+                if (isset($this->messages[$key])) {
+                    unset($this->messages[$key]);
+                    $changed = true;
+                }
+            } elseif ($message->authorId !== null && $message->authorId !== '') {
+                $before = count($this->messages);
                 $this->messages = array_filter($this->messages, static fn (array $m): bool => ! ($m['platform'] === $platform && $m['room'] === $message->target && $m['author_id'] === $message->authorId));
+                $changed = count($this->messages) !== $before;
             }
-            $this->persist();
+            if ($changed) {
+                $this->persist();
+            }
 
             return;
         }
-        if (! $this->allowed($platform, $message->target, $message->authorId ?? '') || $message->id === null) {
+        if (! $this->allowed($platform, $message->target, $message->authorId ?? '') || $message->id === null || $message->id === '') {
             return;
         }
         $key = $this->key($platform, $message->target, $message->id);
         // Do not archive commands or empty edits; an edit removes the old excerpt too.
-        $text = trim((string) preg_replace('/\s+/u', ' ', $message->text ?? ''));
-        if ($text === '' || preg_match('/^[!\/]/u', $text)) {
-            unset($this->messages[$key]);
-            $this->persist();
+        $normalized = preg_replace('/\s+/u', ' ', $message->text ?? '');
+        if ($normalized === null) {
+            return; // ignore malformed UTF-8 rather than silently dropping a valid excerpt
+        }
+        $text = trim($normalized);
+        if ($text === '' || preg_match('/^[!\/]/u', $text) === 1) {
+            if (isset($this->messages[$key])) {
+                unset($this->messages[$key]);
+                $this->persist();
+            }
 
             return;
         }

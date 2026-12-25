@@ -142,6 +142,9 @@ Everything is qualified by the network it belongs to — always, on every surfac
 /youtube  link | here | unlink | list | status | reset      the bridge (admin)
           quota | say
           mod      ban | timeout | unban | delete
+
+/mesh     status | metrics | peers | cache | shards | audit | selftest   (admin, Discord only)
+          restart | backup | job                                          (owner only, Discord only)
 ```
 
 Each of those works as a Discord slash command, as a Discord prefix command, in
@@ -248,3 +251,29 @@ Restart/capacity gaps remain visible to the consumer; source timestamps mean obs
 time, not original-send time. A recorded plan is not evidence of finished development.
 Shutdown flushes queued writes; forced process termination can lose pending observations.
 Persisted Newsletter editions/public posts are not retroactively erased by feed deletions.
+
+## Rigmesh integration
+
+BridgeBot integrates the Rigmesh PHP stack (`rigmesh-protocol`, `rigmesh-security`,
+`rigmesh-transport`, `rigmesh-storage`, `rigmesh-ram`, and `rigmesh-discord`):
+
+- **RAM cache (`rigmesh-ram`)**: `VirtualRamPool` + `LocalRamSlab` + optional
+  `EncryptedSpillStore` wired into DiscordPHP's `CacheConfig` with `compress: false`
+  (`PageCodec` already applies deflate-1 compression). Zeroized on shutdown.
+- **Signed audit trail (`rigmesh-security`)**: fail-soft Ed25519-signed, SHA-256
+  hash-chained log under `storage/rigmesh-audit.jsonl` (refuses symlinks).
+- **Allowlisted backups (`rigmesh-storage`)**: commit-marker-gated chunked backups
+  under `storage/rigmesh-backups` including only `bridges.json`, `twitch-live.json`,
+  `newsletter-feed.json`, and `rigmesh-audit.jsonl` — never `.env`, `config.json`, or
+  `rigmesh-identity.json`.
+- **Loopback IPC (`rigmesh-protocol` / `rigmesh-transport`)**: async `127.0.0.1`-only
+  RM01 client reading `<stateDir>/ipc.json`, refusing symlinks and scrubbing tokens.
+- **Shard coordinator & `/mesh` commands (`rigmesh-discord`)**: registers/heartbeats
+  the local shard and exposes Discord-only `/mesh` subcommands via Bridge's
+  `ActionRegistry` (mutating actions enforce `DISCORD_OWNER_ID` via `AuthorizationGate`).
+
+Verify offline and loopback IPC readiness without a Discord token:
+
+```bash
+composer rigmesh:selftest
+```
