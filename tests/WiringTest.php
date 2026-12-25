@@ -193,6 +193,63 @@ final class WiringTest extends TestCase
         @rmdir($dir);
     }
 
+    public function testRigmeshCacheAndMeshActionsWireCleanlyIntoBot(): void
+    {
+        $dir = sys_get_temp_dir() . '/bridgebot-mesh-' . bin2hex(random_bytes(6));
+        @mkdir($dir, 0o777, true);
+
+        $loop = new StreamSelectLoop();
+        $runtime = \BridgeBot\Mesh\MeshRuntime::create(
+            new \BridgeBot\Mesh\MeshConfig(enabled: true, stateDir: $dir . '/missing-ipc', ramCache: true, ramMb: 16),
+            $dir,
+            ownerId: '100',
+            loop: $loop,
+        );
+
+        try {
+            $cacheConfig = $runtime->cacheConfig();
+            $this->assertNotNull($cacheConfig);
+            $this->assertFalse($cacheConfig->compress);
+
+            $environment = Environment::fromArray([
+                'DISCORD_TOKEN' => 'test.token.here',
+                'TWITCH_CLIENT_ID' => 'cid',
+                'TWITCH_NICK' => 'bot',
+                'TELEGRAM_TOKEN' => '123:abc',
+            ], $dir . '/.env');
+
+            $config = Config::fromEnvironment($environment, $dir . '/bridges.json');
+            $bot = new Bot($config, new Store($config->storePath, Filesystem::blocking()), [
+                'logger' => new NullLogger(),
+                'loop' => $loop,
+                'cache' => $cacheConfig,
+            ]);
+
+            $bot->addConnector(new TwitchConnector(TwitchConfig::fromEnvironment($environment)));
+            $bot->addConnector(new TelegramConnector(TelegramConfig::fromEnvironment($environment)));
+            $bot->getActions()->addAll(new \BridgeBot\Mesh\MeshActions($runtime));
+            $bot->addModule(new \BridgeBot\Mesh\MeshModule($runtime));
+
+            $this->assertTrue($bot->getActions()->has('mesh status'));
+            $this->assertTrue($bot->getActions()->has('mesh backup'));
+            $this->assertSame($this->registry()->count() + 10, $bot->getActions()->count());
+        } finally {
+            $runtime->shutdown();
+            $it = new \RecursiveIteratorIterator(
+                new \RecursiveDirectoryIterator($dir, \RecursiveDirectoryIterator::SKIP_DOTS),
+                \RecursiveIteratorIterator::CHILD_FIRST,
+            );
+            foreach ($it as $item) {
+                if ($item->isLink() || $item->isFile()) {
+                    @unlink($item->getPathname());
+                } elseif ($item->isDir()) {
+                    @rmdir($item->getPathname());
+                }
+            }
+            @rmdir($dir);
+        }
+    }
+
     /** @return array<string, Connector> */
     private function connectors(): array
     {

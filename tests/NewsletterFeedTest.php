@@ -75,6 +75,79 @@ final class NewsletterFeedTest extends TestCase
         NewsletterFeed::policy('{"telegram":[123]}');
     }
 
+    public function testSavedMessagesStripUnexpectedKeysAndEvictOldestFirst(): void
+    {
+        $snapshot = [];
+        $saved = [
+            [
+                'platform' => 'telegram',
+                'room' => 'public',
+                'author_id' => 'owner',
+                'id' => 'newer',
+                'text' => 'newer entry',
+                'created_at' => '2026-10-11T12:00:00+00:00',
+                'updated_at' => '2026-10-11T12:00:00+00:00',
+                'revised' => false,
+                'profileUrl' => 'https://example.invalid/avatar',
+                'secret' => 'must-be-dropped',
+            ],
+            [
+                'platform' => 'telegram',
+                'room' => 'public',
+                'author_id' => 'owner',
+                'id' => 'older',
+                'text' => 'older entry',
+                'created_at' => '2026-10-11T09:00:00+00:00',
+                'updated_at' => '2026-10-11T09:00:00+00:00',
+                'revised' => false,
+            ],
+        ];
+        $feed = new NewsletterFeed(
+            ['telegram' => ['owner']],
+            ['telegram' => ['public']],
+            static function (array $data) use (&$snapshot): void {
+                $snapshot = $data;
+            },
+            $saved,
+            clock: static fn (): \DateTimeImmutable => new \DateTimeImmutable('2026-10-11T13:00:00Z'),
+            capacity: 1,
+        );
+        $feed->persist();
+
+        self::assertCount(1, $snapshot['messages']);
+        self::assertSame('newer', $snapshot['messages'][0]['id']);
+        self::assertArrayNotHasKey('profileUrl', $snapshot['messages'][0]);
+        self::assertArrayNotHasKey('secret', $snapshot['messages'][0]);
+    }
+
+    public function testEmptyIdsInvalidUtf8AndUnrelatedDeletionsAreSafe(): void
+    {
+        $saves = 0;
+        $snapshot = [];
+        $feed = new NewsletterFeed(
+            ['telegram' => ['owner']],
+            ['telegram' => ['public']],
+            static function (array $data) use (&$snapshot, &$saves): void {
+                ++$saves;
+                $snapshot = $data;
+            },
+            clock: static fn (): \DateTimeImmutable => new \DateTimeImmutable('2026-10-11T10:00:00Z'),
+        );
+
+        $feed->record('telegram', new Incoming('public', 'Owner', 'owner', 'valid', '1'));
+        self::assertSame(1, $saves);
+
+        $feed->record('telegram', new Incoming('public', 'Owner', 'owner', 'empty id', ''));
+        $feed->record('telegram', new Incoming('public', 'Owner', 'owner', "\xFF\xFE", '1', edited: true));
+        $feed->record('telegram', Incoming::deletion('public', 'unknown-id'));
+        $feed->record('telegram', Incoming::purge('public', 'other-author'));
+        $feed->record('telegram', new Incoming('public', 'Owner', 'owner', '!cmd', 'untracked'));
+
+        self::assertSame(1, $saves);
+        self::assertCount(1, $snapshot['messages']);
+        self::assertSame('valid', $snapshot['messages'][0]['text']);
+    }
+
     private function feed(array &$snapshot, int $capacity = 500): NewsletterFeed
     {
         return new NewsletterFeed(['telegram' => ['owner']], ['telegram' => ['public']], static function (array $data) use (&$snapshot): void {

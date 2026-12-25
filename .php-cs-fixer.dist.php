@@ -3,11 +3,12 @@
 // The application is one entrypoint and its tests; there is no src/ here,
 // because everything it does lives in the packages it requires.
 $finder = PhpCsFixer\Finder::create()
-    ->in([__DIR__ . '/tests', __DIR__ . '/integration'])
-    ->append([__DIR__ . '/bot.php']);
+    ->in([__DIR__ . '/src', __DIR__ . '/tests', __DIR__ . '/integration'])
+    ->append([__DIR__ . '/bot.php', __DIR__ . '/bin/rigmesh-selftest.php']);
 
 return (new PhpCsFixer\Config())
     ->setRiskyAllowed(true)
+    ->setUnsupportedPhpVersionAllowed(true)
     ->setRules([
         '@PSR12' => true,
         '@PHP82Migration' => true,

@@ -16,7 +16,7 @@ jobs:
         # Windows is where this bot is usually hosted, so it is tested there
         # as well as on Linux.
         os: [ubuntu-latest, windows-latest]
-        php: ['8.4', '8.5']
+        php: ['8.6']
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -25,7 +25,7 @@ jobs:
         uses: shivammathur/setup-php@v2
         with:
           php-version: ${{ matrix.php }}
-          extensions: mbstring, zlib
+          extensions: mbstring, zlib, sodium
           coverage: none
           tools: composer
 
@@ -52,11 +52,19 @@ jobs:
         run: composer install --no-interaction --no-progress
 
       - name: Lint
-        run: php -l bot.php
+        shell: bash
+        run: |
+          php -l bot.php
+          php -l bin/rigmesh-selftest.php
+          php -l integration/NewsletterFeed.php
+          find src tests -name '*.php' -exec php -l {} +
 
       - name: PHPUnit
         run: vendor/bin/phpunit
 
+      - name: Rigmesh self-test
+        run: php bin/rigmesh-selftest.php
+
       - name: Code style
-        if: matrix.os == 'ubuntu-latest' && matrix.php == '8.4'
+        if: matrix.os == 'ubuntu-latest' && matrix.php == '8.6'
         run: vendor/bin/php-cs-fixer fix --dry-run --diff

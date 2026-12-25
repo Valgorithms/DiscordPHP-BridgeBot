@@ -25,6 +25,10 @@ use Bridge\Twitch\TwitchConnector;
 use Bridge\YouTube\YouTubeConfig;
 use Bridge\YouTube\YouTubeConnector;
 use BridgeBot\Integration\NewsletterFeed;
+use BridgeBot\Mesh\MeshActions;
+use BridgeBot\Mesh\MeshConfig;
+use BridgeBot\Mesh\MeshModule;
+use BridgeBot\Mesh\MeshRuntime;
 use Monolog\Formatter\LineFormatter;
 use Monolog\Handler\StreamHandler;
 use Monolog\Level;
@@ -62,7 +66,13 @@ try {
 }
 
 $logger = new Logger('bridge');
-$handler = new StreamHandler('php://stdout', Level::fromName($config->logLevel));
+try {
+    $level = Level::fromName($config->logLevel);
+} catch (Throwable) {
+    fwrite(STDERR, sprintf("Invalid LOG_LEVEL '%s' — falling back to 'info'.\n", $config->logLevel));
+    $level = Level::Info;
+}
+$handler = new StreamHandler('php://stdout', $level);
 
 // `%context%` matters more than it looks. DiscordPHP reports a fatal gateway
 // close as the message "not reconnecting - critical op code" with the code
@@ -71,15 +81,35 @@ $handler = new StreamHandler('php://stdout', Level::fromName($config->logLevel))
 $handler->setFormatter(new LineFormatter("[%datetime%] %level_name%: %message% %context%\n", 'H:i:s', true, true));
 $logger->pushHandler($handler);
 
+// Rigmesh runtime: RAM cache (with double-compression disabled), Ed25519 signed
+// audit log, allowlisted chunked backups, shard coordinator, and loopback IPC.
+$newsletterFeedEnv = $environment->get('NEWSLETTER_BRIDGE_FEED');
+$meshConfig = MeshConfig::fromEnvironment($environment);
+$meshRuntime = MeshRuntime::create(
+    config: $meshConfig,
+    baseDir: $baseDir,
+    ownerId: $config->discordOwnerId,
+    bridgesPath: $config->storePath,
+    twitchLivePath: $baseDir . '/storage/twitch-live.json',
+    newsletterFeedPath: $newsletterFeedEnv,
+    logger: $logger,
+);
+register_shutdown_function(static fn () => $meshRuntime->shutdown());
 
 // One filesystem for the process: asynchronous where the host has ext-uv or
 // ext-eio, durable and blocking where it does not. Either way a save never
 // makes the loop wait on the caller's side.
-$store = new Store($config->storePath, Filesystem::create());
+$filesystem = Filesystem::create();
+$store = new Store($config->storePath, $filesystem);
 
 // One Discord connection, and therefore one Discord\Http — which is where the
 // rate-limit buckets live. Nothing else in the process may hold one.
-$bot = new Bot($config, $store, ['logger' => $logger]);
+$botOptions = ['logger' => $logger];
+$cacheConfig = $meshRuntime->cacheConfig();
+if ($cacheConfig !== null) {
+    $botOptions['cache'] = $cacheConfig;
+}
+$bot = new Bot($config, $store, $botOptions);
 
 // Watch for that close and explain it. There is no event to listen for; the
 // library only ever reports the code by logging it, so this reads it back off
@@ -94,11 +124,12 @@ $bot = new Bot($config, $store, ['logger' => $logger]);
 // below share it.
 $fatal = new ArrayObject();
 
-$logger->pushProcessor(static function (LogRecord $record) use ($bot, $fatal): LogRecord {
+$logger->pushProcessor(static function (LogRecord $record) use ($bot, $fatal, $meshRuntime): LogRecord {
     $op = GatewayDiagnostics::fromLogContext($record->message, $record->context);
 
     if ($op !== null && $fatal->count() === 0) {
         $fatal->append($op);
+        $meshRuntime->auditTrail()->record('system', 'bridge.fatal_close', 'observe', 'error', ['op' => $op]);
 
         // Straight to stderr rather than through the logger, which would
         // re-enter this processor, and so that it is visible at any log level.
@@ -133,22 +164,59 @@ if (YouTubeConfig::isConfigured($environment)) {
 }
 
 // Disabled unless the operator explicitly names both their accounts and public rooms.
-if ($feedPath = $environment->get('NEWSLETTER_BRIDGE_FEED')) {
+$flushNewsletterFeed = null;
+if ($newsletterFeedEnv !== null) {
     try {
+        clearstatcache(true, $newsletterFeedEnv);
+        if (str_contains($newsletterFeedEnv, "\0") || is_link($newsletterFeedEnv) || is_link($newsletterFeedEnv . JsonFile::BACKUP_SUFFIX)) {
+            throw new RuntimeException('Newsletter feed target must not be a symlink.');
+        }
+
         $authors = NewsletterFeed::policy($environment->require('NEWSLETTER_BRIDGE_AUTHOR_IDS'));
         $rooms = NewsletterFeed::policy($environment->require('NEWSLETTER_BRIDGE_PUBLIC_ROOMS'));
-        $feedFile = new JsonFile($feedPath, Filesystem::create());
+        $feedFile = new JsonFile($newsletterFeedEnv, $filesystem);
         $saved = $feedFile->load();
-        $feed = new NewsletterFeed($authors, $rooms, static fn (array $data) => $feedFile->save($data)->then(null, static function () use ($logger): void {
-            $logger->warning('[newsletter] could not save the Bridge feed; coverage may be incomplete');
-        }), (array) ($saved['messages'] ?? []));
+        if ($feedFile->warnings() !== []) {
+            $bot->addStartupWarnings('newsletter feed', $feedFile->warnings());
+        }
+
+        $messages = is_array($saved['messages'] ?? null) ? $saved['messages'] : [];
+        $feed = new NewsletterFeed(
+            $authors,
+            $rooms,
+            static function (array $data) use ($feedFile, $logger): void {
+                $feedFile->save($data);
+                $feedFile->saved()->then(
+                    static function (bool $ok) use ($logger): void {
+                        if (! $ok) {
+                            $logger->warning('[newsletter] could not save the Bridge feed; coverage may be incomplete');
+                        }
+                    },
+                    static function () use ($logger): void {
+                        $logger->warning('[newsletter] could not save the Bridge feed; coverage may be incomplete');
+                    },
+                );
+            },
+            $messages,
+        );
         $bot->addModule($feed);
-        register_shutdown_function(static fn () => $feedFile->flush());
+        $flushNewsletterFeed = static fn (): bool => $feedFile->flush();
+        register_shutdown_function($flushNewsletterFeed);
+        $meshRuntime->auditTrail()->record('system', 'newsletter.enabled', 'observe', 'ok');
         $logger->info('[newsletter] public-room owner feed enabled; no historical chat backfill');
-    } catch (Throwable) {
-        $logger->warning('[newsletter] feed disabled: check its path and explicit account/public-room policy');
+    } catch (Throwable $e) {
+        $meshRuntime->auditTrail()->record('system', 'newsletter.disabled', 'observe', 'error', ['error_type' => $e::class]);
+        $logger->warning(sprintf(
+            '[newsletter] feed disabled (%s): check its path and explicit account/public-room policy',
+            $e::class,
+        ));
     }
 }
+
+// Register `/mesh` in Bridge's ActionRegistry before `run()` so SlashAdapter,
+// DiscordAdapter, and CommandSync pruning all include it cleanly.
+$bot->getActions()->addAll(new MeshActions($meshRuntime, $flushNewsletterFeed));
+$bot->addModule(new MeshModule($meshRuntime));
 
 if ($bot->connectors() === []) {
     fwrite(STDERR, "No connectors are configured — there is nothing to bridge. See .env.example.\n");
@@ -162,6 +230,11 @@ if (! $config->hasOwner()) {
         . 'DM\'d when a bridge breaks. That is the safe default; set one to change it.',
     );
 }
+
+$meshRuntime->auditTrail()->record('system', 'bridge.startup', 'observe', 'ok', [
+    'connectors' => array_keys($bot->connectors()),
+    'ram_cache' => $cacheConfig !== null,
+]);
 
 $logger->info(sprintf(
     '[bridge] starting with %d connector(s): %s',
@@ -207,6 +280,14 @@ if (PHP_OS_FAMILY === 'Windows' && function_exists('sapi_windows_set_ctrl_handle
 }
 
 $bot->run();
+
+if ($flushNewsletterFeed !== null) {
+    $flushNewsletterFeed();
+}
+$meshRuntime->auditTrail()->record('system', 'bridge.shutdown', 'observe', 'ok', [
+    'fatal_close' => $fatal->count() > 0,
+]);
+$meshRuntime->shutdown();
 
 // Only reached once the loop has stopped: a normal shutdown, or a close Discord
 // will not come back from (see the log processor above).
